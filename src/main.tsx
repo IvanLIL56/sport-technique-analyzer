@@ -1,46 +1,165 @@
-import React,{useRef,useState,useEffect} from 'react';
+import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {PoseLandmarker} from '@mediapipe/tasks-vision';
 import {createPose} from './core/pose';
-import {metrics,Point} from './core/biomechanics';
+import {metrics,bestSide,sideQuality,emptyAngles,type Angles,type Point,type Side} from './core/biomechanics';
+import {AthleteTracker,type TrackStatus} from './core/tracking';
+import {analyzeSquat,phaseAt,smoothFrames,profiles,type SquatProfile,type Rep} from './core/exercises/squat';
 import {prepareVideo,seekFrame,describeVideoError} from './core/video';
 import './style.css';
-type Sample={t:number;p:Point[];knee:number|null;hip:number|null;trunk:number|null};
-function App(){
- const video=useRef<HTMLVideoElement>(null),canvas=useRef<HTMLCanvasElement>(null),stop=useRef(false);
- const [url,setUrl]=useState(''),[mode,setMode]=useState<'lite'|'heavy'>('lite'),[busy,setBusy]=useState(false),[status,setStatus]=useState('Выберите видео сбоку'),[samples,setSamples]=useState<Sample[]>([]),[current,setCurrent]=useState<Sample|null>(null);
- useEffect(()=>()=>{if(url)URL.revokeObjectURL(url)},[url]);
- function draw(s:Sample|null){const v=video.current,c=canvas.current;if(!v||!c)return;const scale=Math.min(1,1200/Math.max(1,v.videoWidth,v.videoHeight));const w=Math.round(v.videoWidth*scale),h=Math.round(v.videoHeight*scale);if(c.width!==w)c.width=w;if(c.height!==h)c.height=h;const g=c.getContext('2d');if(!g)return;g.clearRect(0,0,c.width,c.height);if(!s)return;g.strokeStyle='#38e5d0';g.fillStyle='#fff';g.lineWidth=Math.max(2,c.width/220);for(const {start,end} of PoseLandmarker.POSE_CONNECTIONS){const a=s.p[start],b=s.p[end];if(!a||!b||(a.visibility??0)<.6||(b.visibility??0)<.6)continue;g.beginPath();g.moveTo(a.x*c.width,a.y*c.height);g.lineTo(b.x*c.width,b.y*c.height);g.stroke()}for(const p of s.p){if((p.visibility??0)<.6)continue;g.beginPath();g.arc(p.x*c.width,p.y*c.height,Math.max(2,c.width/180),0,Math.PI*2);g.fill()}}
- function sync(){const t=video.current?.currentTime??0;const s=samples.length?samples.reduce((a,b)=>Math.abs(a.t-t)<Math.abs(b.t-t)?a:b):null;const visible=s&&Math.abs(s.t-t)<=0.15?s:null;setCurrent(visible);draw(visible)}
- async function analyze(){
- const v=video.current;if(!v||busy||!url)return;
- setBusy(true);stop.current=false;setSamples([]);setCurrent(null);draw(null);
- let model:PoseLandmarker|undefined;const out:Sample[]=[];
- let complete=false;
- try{
-  setStatus('Подготовка видео…');await prepareVideo(v);
-  if(stop.current){setStatus('Анализ остановлен');return}
-  setStatus('Загрузка модели…');model=await createPose(mode);
-  const step=1/(mode==='lite'?10:30),duration=v.duration;
-  for(let i=0;i*step<duration&&!stop.current;i++){
-   const t=i*step;
-   await seekFrame(v,t);
-   if(stop.current)break;
-   const result=model.detectForVideo(v,t*1000);
-   const p=result.landmarks[0]??[];
-   const m=p.length?metrics(p,v.videoWidth,v.videoHeight):{knee:null,hip:null,trunk:null};
-   const s={t,p,...m};out.push(s);setCurrent(s);draw(s);
-   setStatus('Анализ: '+Math.min(99,Math.round((t+step)/duration*100))+'%');
-   await new Promise(r=>setTimeout(r,0));
-  }
-  complete=!stop.current;
-  setStatus(complete?'Анализ завершён · '+out.length+' кадров':'Анализ остановлен · '+out.length+' кадров');
- }catch(e){setStatus((e instanceof Error?e.message:String(e))+(out.length?' Сохранены '+out.length+' обработанных кадров.':''))}
- finally{
-  v.pause();model?.close();setSamples(out);setBusy(false);
- }
+
+const VERSION='0.2.0', MODEL_VERSION='0.10.21';
+type Mode='lite'|'heavy';
+type Selection={x:number;y:number;t:number};
+type RawFrame={t:number;mediaTime:number;p:Point[];tracking:TrackStatus};
+type Sample=RawFrame&Angles;
+type Run={mode:Mode;profile:SquatProfile;name:string;start:number;end:number;w:number;h:number;complete:boolean;elapsed:number;id:string};
+const series=[{key:'knee',label:'Колено',color:'#38e5d0'},{key:'hip',label:'Тазобедренный',color:'#ffbd59'},{key:'trunk',label:'Корпус',color:'#c4a7ff'}] as const;
+const phases={top:'Верхняя точка',descent:'Опускание',bottom:'Нижняя точка',ascent:'Подъём',unknown:'Вне выделенного повтора'};
+const format=(v:number|null|undefined,d=0)=>v==null?'—':v.toFixed(d)+'°';
+const seconds=(v:number)=>v.toFixed(2)+' с';
+function nearest<T extends {t:number}>(frames:T[],t:number):T|null{
+ if(!frames.length)return null;
+ let l=0,r=frames.length-1;
+ while(l<r){const m=Math.floor((l+r)/2);if(frames[m].t<t)l=m+1;else r=m}
+ const a=frames[l],b=frames[Math.max(0,l-1)],f=Math.abs(a.t-t)<Math.abs(b.t-t)?a:b;
+ return Math.abs(f.t-t)<=0.15?f:null;
 }
- function exportCsv(){const data=['time_s,knee_deg,hip_deg,trunk_deg',...samples.map(s=>[s.t.toFixed(3),s.knee?.toFixed(2)??'',s.hip?.toFixed(2)??'',s.trunk?.toFixed(2)??''].join(','))].join('\n');const u=URL.createObjectURL(new Blob([data],{type:'text/csv'}));const a=document.createElement('a');a.href=u;a.download='squat-analysis.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
- return <main><header><small>SPORT TECHNIQUE · v0.1.1</small><h1>Техника движения</h1><p>Приседания · локальный видеоанализ</p></header><section><label className="upload">Выбрать видео<input type="file" accept="video/*" disabled={busy} onChange={e=>{const f=e.target.files?.[0];if(f){setUrl(URL.createObjectURL(f));setSamples([]);setCurrent(null);draw(null);setStatus('Подготовка видео…')}}}/></label><div className="stage"><video ref={video} src={url||undefined} controls={!busy} preload="auto" playsInline onLoadedMetadata={()=>{if(!busy){const v=video.current;if(v&&Number.isFinite(v.duration))setStatus('Видео загружено · '+v.duration.toFixed(1)+' с · '+v.videoWidth+'×'+v.videoHeight)}}} onLoadedData={()=>{if(!busy&&video.current&&!video.current.error){const v=video.current;setStatus('Видео готово · '+v.duration.toFixed(1)+' с')}}} onError={()=>{if(!busy&&video.current)setStatus(describeVideoError(video.current))}} onSeeked={()=>{if(!busy)sync()}} onTimeUpdate={()=>{if(!busy)sync()}}/><canvas ref={canvas}/></div><div className="modes">{(['lite','heavy'] as const).map(m=><button key={m} disabled={busy} className={mode===m?'active':''} onClick={()=>setMode(m)}>{m==='lite'?'Быстрый · 10 Гц':'Точный · 30 Гц'}</button>)}</div><button className="primary" disabled={!url||busy} onClick={analyze}>Анализировать</button>{busy&&<button onClick={()=>{stop.current=true}}>Остановить</button>}<p role="status">{status}</p></section><section><h2>Биомеханика</h2><div className="metrics">{(['knee','hip','trunk'] as const).map((k,i)=><div key={k}><small>{['Колено','Тазобедр.','Корпус'][i]}</small><strong>{current?.[k]!=null?Math.round(current[k]!)+'°':'—'}</strong></div>)}</div>{samples.length>1&&<><svg viewBox="0 0 360 190" className="chart" onClick={e=>{const r=e.currentTarget.getBoundingClientRect();if(video.current)video.current.currentTime=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*samples.at(-1)!.t}}>{[0,90,180].map(a=><g key={a}><line x1="0" x2="360" y1={180-a} y2={180-a} stroke="#536071"/><text x="2" y={Math.max(12,178-a)} fill="#aab8ca" fontSize="10">{a}°</text></g>)}{(['knee','hip','trunk'] as const).map((k,i)=><path key={k} fill="none" stroke={['#38e5d0','#ffbd59','#c4a7ff'][i]} strokeWidth="2" strokeDasharray={i===1?"5 2":i===2?"2 2":undefined} d={samples.map((s,j)=>s[k]==null?'':((j===0||samples[j-1][k]==null?'M':'L')+(s.t/(samples.at(-1)!.t||1)*360)+' '+(180-s[k]!))).join(' ')}/>)}</svg><div className="legend" aria-label="Легенда графика"><span><i className="knee"/>Колено</span><span><i className="hip"/>Тазобедренный</span><span><i className="trunk"/>Корпус</span></div><div className="chart-meta"><span>0 с</span><span>{samples.at(-1)!.t.toFixed(1)} с</span></div><p>Кадр: {current?.t.toFixed(2)??'—'} с · измерения доступны для {Math.round(samples.filter(s=>s.knee!==null&&s.hip!==null&&s.trunk!==null).length/samples.length*100)}% обработанных кадров. Нажмите на график для перехода к кадру.</p><button onClick={exportCsv}>Экспорт CSV</button></>}</section><footer>Снимайте сбоку, держите всё тело в кадре. Углы являются оценочными 2D измерениями. Видео не отправляется на сервер; модель загружается из сети.</footer></main>
+function download(name:string,data:string,type:string){
+ const u=URL.createObjectURL(new Blob([data],{type})),a=document.createElement('a');
+ a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),3000);
+}
+function csv(rows:(string|number|null|undefined)[][]){return rows.map(r=>r.map(v=>v==null?'':'"'+String(v).replaceAll('"','""')+'"').join(',')).join('\n')}
+function Report({reps,jump}:{reps:Rep[];jump:(t:number)=>void}){
+ const count=reps.filter(r=>r.complete).length;
+ return <section><div className="section-head"><h2>Подход</h2><strong>{count} {count===1?'повтор':'повт.'}</strong></div>
+ <p>{reps.length-count?('Незавершённых или неопределённых циклов: '+(reps.length-count)+'. '):''}Подсчёт по циклу «верх → низ → верх», после медианной фильтрации. Это не судейская оценка глубины.</p>
+ {!reps.length&&<p>Полных циклов не выделено. Проверьте границы видео, выбор спортсмена и видимость суставов.</p>}
+ <div className="rep-list">{reps.map(r=><article key={r.number} className="rep"><div className="section-head"><h3>Повтор {r.number}</h3><span className={r.complete?'tag':'tag caution'}>{r.complete?'Завершён':'Не подтверждён'}</span></div>
+ {!r.complete&&<p>{r.reason}</p>}
+ <div className="rep-grid"><div><small>Колено · минимум</small><strong>{format(r.kneeMin,1)}</strong></div><div><small>Таз · внизу</small><strong>{format(r.hipAtBottom,1)}</strong></div><div><small>Корпус · внизу</small><strong>{format(r.trunkAtBottom,1)}</strong></div><div><small>Корпус · максимум</small><strong>{format(r.trunkMax,1)}</strong></div></div>
+ <div className="phase-grid"><div><small>Вниз</small><b>{seconds(r.down)}</b></div><div><small>Вблизи дна*</small><b>{seconds(r.nearBottom)}</b></div><div><small>Вверх</small><b>{r.complete?seconds(r.up):'—'}</b></div></div>
+ <div className="rep-bottom"><span>Данные: {Math.round(r.coverage*100)}%</span><button onClick={()=>jump(r.bottom)}>Кадр {seconds(r.bottom)}</button></div>
+ </article>)}</div>
+ {reps.length>0&&<p>* Время, когда угол колена не более чем на 5° больше минимального. Не равнозначно фактической паузе.</p>}</section>;
+}
+
+function App(){
+ const video=useRef<HTMLVideoElement>(null),canvas=useRef<HTMLCanvasElement>(null),stage=useRef<HTMLDivElement>(null),stop=useRef(false);
+ const [url,setUrl]=useState(''),[name,setName]=useState(''),[duration,setDuration]=useState(0),[mode,setMode]=useState<Mode>('lite'),[profile,setProfile]=useState<SquatProfile>('back-squat'),[selection,setSelection]=useState<Selection|null>(null),[end,setEnd]=useState(0),[picking,setPicking]=useState(false),[preparing,setPreparing]=useState(false),[busy,setBusy]=useState(false),[status,setStatus]=useState('Выберите видео'),[progress,setProgress]=useState(0),[raw,setRaw]=useState<RawFrame[]>([]),[live,setLive]=useState<Sample|null>(null),[position,setPosition]=useState(0),[run,setRun]=useState<Run|null>(null),[side,setSide]=useState<'auto'|'left'|'right'>('auto'),[filtered,setFiltered]=useState(true);
+ const resolvedSide:Side=useMemo(()=>side==='left'?0:side==='right'?1:bestSide(raw.map(f=>f.p)),[side,raw]);
+ const measured:Sample[]=useMemo(()=>raw.map(f=>({...f,...(run?metrics(f.p,run.w,run.h,resolvedSide):emptyAngles)})),[raw,run,resolvedSide]);
+ const smoothed=useMemo(()=>smoothFrames(measured),[measured]);
+ const samples=filtered?smoothed:measured;
+ const reps=useMemo(()=>analyzeSquat(smoothed),[smoothed]);
+ const current=busy?live:nearest(samples,position);
+ const matched=raw.filter(f=>f.tracking==='matched').length;
+ const coverage=measured.filter(f=>f.knee!==null&&f.hip!==null&&f.trunk!==null).length;
+ useEffect(()=>()=>{if(url)URL.revokeObjectURL(url)},[url]);
+ function draw(p:Point[],mark?:Selection|null){
+  const v=video.current,c=canvas.current;if(!v||!c)return;
+  const scale=Math.min(1,1200/Math.max(1,v.videoWidth,v.videoHeight));
+  const w=Math.round(v.videoWidth*scale),h=Math.round(v.videoHeight*scale);
+  if(c.width!==w)c.width=w;if(c.height!==h)c.height=h;
+  const g=c.getContext('2d');if(!g||!w||!h)return;
+  g.clearRect(0,0,w,h);g.strokeStyle='#38e5d0';g.fillStyle='#fff';g.lineWidth=Math.max(2,w/220);
+  for(const {start,end} of PoseLandmarker.POSE_CONNECTIONS){
+   const a=p[start],b=p[end];if(!a||!b||(a.visibility??0)<.6||(b.visibility??0)<.6)continue;
+   g.beginPath();g.moveTo(a.x*w,a.y*h);g.lineTo(b.x*w,b.y*h);g.stroke();
+  }
+  for(const a of p){if((a.visibility??0)<.6)continue;g.beginPath();g.arc(a.x*w,a.y*h,Math.max(2,w/180),0,Math.PI*2);g.fill()}
+  if(mark){g.strokeStyle='#ffbd59';g.lineWidth=Math.max(3,w/120);g.beginPath();g.arc(mark.x*w,mark.y*h,Math.max(9,w/40),0,Math.PI*2);g.stroke();g.beginPath();g.moveTo(mark.x*w-w/24,mark.y*h);g.lineTo(mark.x*w+w/24,mark.y*h);g.moveTo(mark.x*w,mark.y*h-w/24);g.lineTo(mark.x*w,mark.y*h+w/24);g.stroke()}
+ }
+ useEffect(()=>{if(!busy){draw(current?.p??[],selection&&Math.abs(position-selection.t)<0.14&&!current?selection:null)}},[current,position,busy,selection]);
+ function resetResult(){setRaw([]);setRun(null);setLive(null);setProgress(0)}
+ function sync(){if(!busy)setPosition(video.current?.currentTime??0)}
+ function jump(t:number){const v=video.current;if(v&&!busy){v.pause();v.currentTime=Math.max(0,Math.min(v.duration-0.001,t));}}
+ function loadFile(f:File){setUrl(URL.createObjectURL(f));setName(f.name);resetResult();setDuration(0);setEnd(0);setSelection(null);setPicking(false);setPosition(0);draw([]);setStatus('Подготовка видео…')}
+ async function beginSelection(){
+  const v=video.current;if(!v||busy)return;
+  setPreparing(true);
+  try{await prepareVideo(v);setPosition(v.currentTime);setPicking(true);setStatus('Коснитесь области таза выбранного спортсмена')}
+  catch(e){setStatus(e instanceof Error?e.message:String(e))}finally{setPreparing(false)}
+ }
+ function pick(e:React.MouseEvent<HTMLButtonElement>){
+  const v=video.current,box=stage.current;if(!v||!box||!v.videoWidth||!v.videoHeight)return;
+  const r=box.getBoundingClientRect(),scale=Math.min(r.width/v.videoWidth,r.height/v.videoHeight);
+  const w=v.videoWidth*scale,h=v.videoHeight*scale,x=(e.clientX-r.left-(r.width-w)/2)/w,y=(e.clientY-r.top-(r.height-h)/2)/h;
+  if(x<0||x>1||y<0||y>1){setStatus('Коснитесь спортсмена внутри видео');return}
+  const t=v.currentTime;if(v.duration-t<0.5){setStatus('Выберите кадр раньше, до начала движения');return}
+  const mark={x,y,t};resetResult();setSelection(mark);setEnd(v.duration);setPicking(false);setPosition(t);draw([],mark);setStatus('Спортсмен выбран. Анализ начнётся с '+t.toFixed(2)+' с.')
+ }
+ async function analyze(){
+  const v=video.current;if(!v||busy||!url||!selection||end-selection.t<0.5)return;
+  setBusy(true);stop.current=false;resetResult();draw([]);
+  let model:PoseLandmarker|undefined;const out:RawFrame[]=[];let complete=false,locked=false,liveSide:Side|null=null;
+  const started=performance.now();const rec:Run={mode,profile,name,start:selection.t,end,w:0,h:0,complete:false,elapsed:0,id:new Date().toISOString().replace(/[:.]/g,'-')};
+  try{
+   setStatus('Подготовка видео…');await prepareVideo(v);
+   rec.w=v.videoWidth;rec.h=v.videoHeight;
+   if(stop.current){setStatus('Анализ остановлен');return}
+   setStatus('Загрузка модели…');model=await createPose(mode);
+   const tracker=new AthleteTracker(selection,v.videoWidth/v.videoHeight);
+   const step=1/(mode==='lite'?10:30),length=end-selection.t;
+   for(let i=0;i*step<length&&!stop.current;i++){
+    const t=selection.t+i*step;
+    await seekFrame(v,t);
+    if(stop.current)break;
+    const result=model.detectForVideo(v,i*step*1000);
+    const match=tracker.match(result.landmarks,t);
+    if(match.status==='matched')locked=true;
+    const f:RawFrame={t,mediaTime:v.currentTime,p:match.p.map(p=>({x:p.x,y:p.y,z:p.z,visibility:p.visibility})),tracking:match.status};
+    out.push(f);
+    if(liveSide===null&&f.p.length)liveSide=side==='left'?0:side==='right'?1:sideQuality(f.p,1)>sideQuality(f.p,0)?1:0;
+    setLive({...f,...metrics(f.p,rec.w,rec.h,liveSide??0)});draw(f.p);setPosition(t);
+    const pct=Math.min(99,Math.round((i*step+step)/length*100));setProgress(pct);
+    setStatus('Анализ: '+pct+'%'+(match.status==='matched'?'':' · спортсмен не подтверждён'));
+    if(!locked&&i*step>0.6)throw new Error('Не удалось подтвердить выбранного спортсмена. Выберите кадр до приседа, отметьте таз и повторите.');
+    if(match.status==='lost')throw new Error('Спортсмен потерян. Анализ остановлен, предыдущие кадры сохранены. Выберите более короткий отрезок или другой ракурс.');
+    await new Promise(r=>setTimeout(r,0));
+   }
+   complete=!stop.current&&locked;
+   if(complete)setProgress(100);
+   setStatus(complete?'Анализ завершён · '+out.length+' кадров':'Анализ остановлен · '+out.length+' кадров');
+  }catch(e){setStatus((e instanceof Error?e.message:String(e))+(out.length?' · кадры: '+out.length:''))}
+  finally{
+   v.pause();model?.close();setRun({...rec,complete,elapsed:(performance.now()-started)/1000});setRaw(out);setBusy(false);setLive(null);
+  }
+ }
+ function stem(){return (name.replace(/\.[^.]*$/,'').replace(/[^\p{L}\p{N}_-]/gu,'_')||'video')+'-'+(run?.profile??profile)+'-'+(run?.mode??mode)+'-'+VERSION+'-'+(run?.id??'')}
+ function exportFrames(){
+  if(!run)return;
+  const rows:(string|number|null|undefined)[][]=[['time_s','media_time_s','knee_deg','hip_deg','trunk_deg','knee_smooth_deg','hip_smooth_deg','trunk_smooth_deg','knee_visibility','hip_visibility','trunk_visibility','tracking','side','exercise','mode','target_hz','model_version','app_version','video_name','run_id','analysis_complete','range_start_s','range_end_s','elapsed_s']];
+  measured.forEach((f,i)=>rows.push([f.t.toFixed(3),f.mediaTime.toFixed(3),f.knee?.toFixed(2),f.hip?.toFixed(2),f.trunk?.toFixed(2),smoothed[i].knee?.toFixed(2),smoothed[i].hip?.toFixed(2),smoothed[i].trunk?.toFixed(2),f.kneeVisibility.toFixed(3),f.hipVisibility.toFixed(3),f.trunkVisibility.toFixed(3),f.tracking,resolvedSide===0?'left':'right',run.profile,run.mode,run.mode==='lite'?10:30,MODEL_VERSION,VERSION,run.name,run.id,String(run.complete),run.start,run.end,run.elapsed.toFixed(2)]));
+  download(stem()+'-frames.csv',csv(rows),'text/csv;charset=utf-8');
+ }
+ function exportReps(){download(stem()+'-reps.csv',csv([['rep','complete','reason','start_s','bottom_s','end_s','knee_min_deg','hip_at_bottom_deg','trunk_at_bottom_deg','trunk_max_deg','descent_s','near_bottom_s','ascent_s','coverage','exercise','mode','side','app_version','run_id'],...reps.map(r=>[r.number,String(r.complete),r.reason,r.start,r.bottom,r.end,r.kneeMin,r.hipAtBottom,r.trunkAtBottom,r.trunkMax,r.down,r.nearBottom,r.complete?r.up:null,r.coverage,run?.profile,run?.mode,resolvedSide===0?'left':'right',VERSION,run?.id])]),'text/csv;charset=utf-8')}
+ function exportRaw(){if(run)download(stem()+'-landmarks.json',JSON.stringify({appVersion:VERSION,modelVersion:MODEL_VERSION,run,side:resolvedSide===0?'left':'right',coordinateSpace:'normalized image x,y; model relative z; visibility',frames:raw,reps}),'application/json')}
+ const first=samples[0]?.t??0,last=samples.at(-1)?.t??0,span=Math.max(0.001,last-first),x=(t:number)=>Math.max(0,Math.min(360,(t-first)/span*360));
+ const editable=!busy&&!preparing;
+ return <main><header><small>SPORT TECHNIQUE · v{VERSION}</small><h1>Техника движения</h1><p>Локальный анализ приседаний</p></header>
+ <section><label className="field">Упражнение<select value={profile} disabled={!editable} onChange={e=>{setProfile(e.target.value as SquatProfile);resetResult()}}>{Object.entries(profiles).map(([id,label])=><option value={id} key={id}>{label}</option>)}</select></label>
+ <label className="upload">Выбрать видео<input type="file" accept="video/*,.mov,.mp4" disabled={!editable} onChange={e=>{const f=e.target.files?.[0];if(f)loadFile(f)}}/></label>
+ <div className="stage" ref={stage}><video ref={video} src={url||undefined} controls={!busy&&!picking} preload="auto" playsInline onLoadedMetadata={()=>{const v=video.current;if(v&&Number.isFinite(v.duration)){setDuration(v.duration);setEnd(v.duration);setStatus('Видео загружено · '+v.duration.toFixed(1)+' с. Выберите спортсмена до первого повтора.')}}} onError={()=>{if(!busy&&video.current)setStatus(describeVideoError(video.current))}} onSeeked={sync} onTimeUpdate={sync}/><canvas ref={canvas}/>
+ {picking&&<button className="pick-layer" aria-label="Коснитесь таза спортсмена" onClick={pick}><span>Коснитесь таза спортсмена</span></button>}</div>
+ <div className="selection-panel"><p>Перемотайте на кадр перед первым повтором и выберите спортсмена. Анализ начнётся с этого кадра.</p>
+ <button className={selection?'selected':'primary'} disabled={!url||!editable||duration<=0} onClick={picking?()=>setPicking(false):beginSelection}>{picking?'Отменить выбор':selection?'Выбрать спортсмена заново':'Выбрать спортсмена касанием'}</button>
+ {selection&&<><div className="range"><span>Начало <b>{seconds(selection.t)}</b></span><span>Конец <b>{seconds(end)}</b></span></div><div className="range-actions"><button disabled={!editable||picking||position<=selection.t+0.5} onClick={()=>{setEnd(Math.min(duration,position));resetResult()}}>Конец здесь</button><button disabled={!editable||picking} onClick={()=>{setEnd(duration);resetResult()}}>До конца видео</button></div></>}
+ </div>
+ <div className="modes">{(['lite','heavy'] as const).map(m=><button key={m} disabled={!editable} className={mode===m?'active':''} onClick={()=>setMode(m)}>{m==='lite'?'Быстрый · 10 Гц':'Точный · 30 Гц'}</button>)}</div>
+ <button className="primary" disabled={!selection||!editable||picking||end-selection.t<0.5} onClick={analyze}>Анализировать</button>{busy&&<><progress max="100" value={progress}/><button onClick={()=>{stop.current=true}}>Остановить</button></>}
+ <p role="status">{status}</p></section>
+ <section><div className="section-head"><h2>Биомеханика</h2>{current&&<span className="tag">{seconds(current.t)}</span>}</div>
+ {raw.length>0&&!busy&&<><div className="quality"><span>Спортсмен: <b>{Math.round(matched/raw.length*100)}%</b></span><span>Углы: <b>{Math.round(coverage/raw.length*100)}%</b></span></div><p>Доля кадров с подтверждённым отслеживанием и доступными углами; не оценка точности.</p><label className="field">Сторона тела<select value={side} onChange={e=>setSide(e.target.value as typeof side)}><option value="auto">Авто · {resolvedSide===0?'левая':'правая'}</option><option value="left">Левая</option><option value="right">Правая</option></select></label><p>Одна сторона используется для всего подхода.</p></>}
+ <div className="metrics">{series.map(s=><div key={s.key}><small>{s.label}</small><strong>{format(current?.[s.key])}</strong></div>)}</div>
+ {current&&!busy&&<p>Фаза: {phases[phaseAt(current.t,reps)]}</p>}
+ {samples.length>1&&!busy&&<><label className="filter"><input type="checkbox" checked={filtered} onChange={e=>setFiltered(e.target.checked)}/> Сглаживание графика</label><svg viewBox="0 0 360 190" className="chart" role="img" aria-label="Динамика углов" onClick={e=>{const r=e.currentTarget.getBoundingClientRect();jump(first+Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*span)}}>
+ {reps.map(r=><rect key={r.number} x={x(r.start)} y="0" width={Math.max(1,x(r.end)-x(r.start))} height="180" fill={r.complete?'#284038':'#514029'} opacity=".55"/>)}
+ {[0,90,180].map(a=><g key={a}><line x1="0" x2="360" y1={180-a} y2={180-a} stroke="#536071"/><text x="2" y={Math.max(12,178-a)} fill="#aab8ca" fontSize="10">{a}°</text></g>)}
+ {series.map((s,i)=><path key={s.key} fill="none" stroke={s.color} strokeWidth="2" strokeDasharray={i===1?'5 2':i===2?'2 2':undefined} d={samples.map((f,j)=>f[s.key]===null?'':((j===0||samples[j-1][s.key]===null?'M':'L')+x(f.t)+' '+(180-f[s.key]!))).join(' ')}/>)}
+ {current&&<line x1={x(current.t)} x2={x(current.t)} y1="0" y2="180" stroke="#fff" strokeWidth="1.5"/>}</svg><div className="legend">{series.map(s=><span key={s.key}><i className={s.key}/>{s.label}</span>)}</div><div className="chart-meta"><span>{first.toFixed(1)} с</span><span>{last.toFixed(1)} с</span></div><input className="timeline" aria-label="Перемотка по проанализированному видео" type="range" min={first} max={last} step={0.033} value={Math.max(first,Math.min(last,position))} onChange={e=>jump(Number(e.target.value))}/><p>Коснитесь графика или перемещайте ползунок для перехода к кадру. Пустые участки означают отсутствие надёжного измерения.</p></>}
+ </section>
+ {raw.length>0&&!busy&&<><Report reps={reps} jump={t=>{jump(t);stage.current?.scrollIntoView({behavior:"smooth",block:"center"})}}/><section><h2>Экспорт</h2><p>{run?.mode==='heavy'?'Heavy · 30 Гц':'Lite · 10 Гц'} · {raw.length} кадров · обработка {run?.elapsed.toFixed(1)} с{run?.complete?'':' · неполный анализ'}</p><div className="exports"><button onClick={exportFrames}>CSV по кадрам</button><button onClick={exportReps}>CSV по повторениям</button><button onClick={exportRaw}>JSON с координатами суставов</button></div></section></>}
+ <footer>Снимайте сбоку, держите всё тело в кадре и выбирайте спортсмена до первого повторения. Измерения 2D оценочные, особенно при перекрытии суставов штангой. Видео обрабатывается локально; модель загружается из сети.</footer></main>
 }
 createRoot(document.getElementById('root')!).render(<App/>);
