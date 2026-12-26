@@ -21,7 +21,8 @@ export class AthleteTracker{
  private lost=false;
  private tap:XY;
  private aspect:number;
- constructor(tap:XY,aspect:number){this.tap=tap;this.aspect=aspect}
+ private lateralLimit:number;
+ constructor(tap:XY,aspect:number,lateralLimit=1.25){this.tap=tap;this.aspect=aspect;this.lateralLimit=lateralLimit}
  match(poses:Point[][],t:number):{p:Point[];status:TrackStatus}{
   if(this.lost)return {p:[],status:'lost'};
   if(this.lastTime!==null&&t-this.lastTime>1.2){this.lost=true;return {p:[],status:'lost'}}
@@ -33,7 +34,7 @@ export class AthleteTracker{
    const movement=distance(c.hip,old.hip,this.aspect)/Math.max(old.scale,c.scale);
    const lateral=origin?Math.abs(c.hip.x-origin.hip.x)*this.aspect/origin.scale:0;
    // Squats are stationary in the horizontal plane. Use position AND torso size.
-   if(ratio<0.52||ratio>1.9||lateral>1.25||movement>0.85)return {c,score:Infinity};
+   if(ratio<0.52||ratio>1.9||lateral>this.lateralLimit||movement>0.85)return {c,score:Infinity};
    return {c,score:movement+0.6*Math.abs(Math.log(ratio))+0.12*lateral};
   }).filter(x=>Number.isFinite(x.score)&&x.score<=(old?0.98:1.05)).sort((a,b)=>a.score-b.score);
   if(!ranked.length)return {p:[],status:'missing'};
@@ -44,3 +45,4 @@ export class AthleteTracker{
   return {p:c.p,status:'matched'};
  }
 }
+
